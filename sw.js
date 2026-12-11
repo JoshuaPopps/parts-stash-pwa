@@ -1,6 +1,7 @@
 /* Parts Stash service worker — app-shell cache so the inventory
  * works offline in the garage. Version the cache name on release. */
-var CACHE = 'parts-stash-v2';
+var CACHE_PREFIX = 'parts-stash-';
+var CACHE = CACHE_PREFIX + 'v3';
 var ASSETS = [
   './', './index.html', './styles.css', './app.js',
   './sw-update.js', './bike-profile.js',
@@ -25,7 +26,10 @@ self.addEventListener('message', function (e) {
 self.addEventListener('activate', function (event) {
   event.waitUntil(
     caches.keys().then(function (keys) {
-      return Promise.all(keys.filter(function (k) { return k !== CACHE; })
+      /* Cache Storage is per-origin and every Pocket Garage app
+       * shares this origin: delete only THIS app's old caches
+       * (same prefix, not the current version), never a sibling's. */
+      return Promise.all(keys.filter(function (k) { return k.indexOf(CACHE_PREFIX) === 0 && k !== CACHE; })
         .map(function (k) { return caches.delete(k); }));
     }).then(function () { return self.clients.claim(); })
   );

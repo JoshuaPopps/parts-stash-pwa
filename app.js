@@ -80,7 +80,51 @@ function escapeHtml(s) {
 /* Store                                                               */
 /* ------------------------------------------------------------------ */
 function emptyStore() {
-  return { version: VERSION, parts: [] };
+  return { version: VERSION, parts: [], next_id: 1 };
+}
+
+/* Corrupt-store quarantine: when the saved value cannot be parsed or
+ * validated, keep the raw bytes under "<key>.corrupt" (with a timestamp
+ * suffix if a different quarantine already exists) instead of silently
+ * wiping them. The next save writes only STORAGE_KEY, so it can never
+ * destroy the quarantine. Returns the quarantine key, or null. */
+function quarantineCorruptValue(storage, key, raw) {
+  if (!storage || raw === null || raw === undefined) return null;
+  var qkey = key + '.corrupt';
+  try {
+    var existing = storage.getItem(qkey);
+    if (existing !== null && existing !== raw) {
+      var stamp = new Date().toISOString().replace(/[^0-9]/g, '').slice(0, 14);
+      var base = qkey + '.' + stamp;
+      qkey = base;
+      var n = 2;
+      while (true) {
+        var cur = storage.getItem(qkey);
+        if (cur === null || cur === raw) break;
+        qkey = base + '-' + n;
+        n++;
+      }
+    }
+    if (storage.getItem(qkey) !== raw) storage.setItem(qkey, raw);
+    return qkey;
+  } catch (e) { return null; }
+}
+
+/* Load the saved store from a storage adapter. On any parse or
+ * validation failure the raw value is quarantined (above) and an
+ * empty store is returned with the error, so the caller can warn —
+ * the corrupt bytes are never silently overwritten. */
+function loadStoreFrom(storage) {
+  var raw = null;
+  try {
+    raw = storage.getItem(STORAGE_KEY);
+    if (!raw) return { store: emptyStore(), corruptKey: null, error: null };
+    return { store: validateImport(JSON.parse(raw)), corruptKey: null, error: null };
+  } catch (e) {
+    return { store: emptyStore(),
+             corruptKey: quarantineCorruptValue(storage, STORAGE_KEY, raw),
+             error: e };
+  }
 }
 
 /* A part, validated. Throws with a plain message on bad input.
@@ -131,12 +175,19 @@ function nextPartId(store) {
     var m = /^p(\d+)$/.exec(p.id || '');
     if (m && +m[1] > max) max = +m[1];
   });
-  return 'p' + (max + 1);
+  /* Monotonic: the persisted next_id counter never goes backward,
+   * so deleting the highest record does not reuse its id. Stores
+   * saved before the counter existed fall back to highest + 1. */
+  var counter = (typeof store.next_id === 'number' && isFinite(store.next_id) &&
+                 Math.floor(store.next_id) === store.next_id && store.next_id > 0)
+    ? store.next_id : 1;
+  return 'p' + Math.max(max + 1, counter);
 }
 
 function addPart(store, fields) {
   var p = validatePartFields(fields);
   p.id = nextPartId(store);
+  store.next_id = Number(p.id.slice(1)) + 1;
   store.parts.push(p);
   return p;
 }
@@ -282,8 +333,14 @@ function validateImport(data) {
     /* Ids are re-minted on import in sequence, so a file that was
      * edited by hand with duplicate or missing ids still loads. */
     p.id = nextPartId(out);
+    out.next_id = Number(p.id.slice(1)) + 1;
     out.parts.push(p);
   });
+  /* A full backup carries its id counter; keep it so ids minted
+   * before the backup are never reused after a restore. */
+  if (typeof data.next_id === 'number' && isFinite(data.next_id) &&
+      Math.floor(data.next_id) === data.next_id && data.next_id > out.next_id)
+    out.next_id = data.next_id;
   return out;
 }
 
@@ -302,7 +359,7 @@ function bikePartsExport(store, bikeKey) {
     exported: todayISO(), stats: parts,
     parts: list.map(function (p) {
       return {
-        id: p.id, name: p.name, part_number: p.part_number,
+        id: p.id, bike_key: p.bike_key, name: p.name, part_number: p.part_number,
         category: p.category, quantity: p.quantity,
         cost: p.cost, value: (p.cost === null || p.cost === undefined) ? null : round2(p.quantity * p.cost),
         bin: p.bin, condition: p.condition,
@@ -389,14 +446,37 @@ if (typeof document !== 'undefined') {
   var store = emptyStore();
   var editingId = null;
 
+  var corruptWarning = null;
+  var quotaWarned = false;
   function loadStore() {
-    try {
-      var raw = storage.getItem(STORAGE_KEY);
-      if (raw) store = validateImport(JSON.parse(raw));
-    } catch (e) { store = emptyStore(); }
+    var loaded = loadStoreFrom(storage);
+    store = loaded.store;
+    if (loaded.error) {
+      corruptWarning = 'Saved data could not be read (' + loaded.error.message + '). ' +
+        (loaded.corruptKey
+          ? 'The original was kept under "' + loaded.corruptKey + '" in this browser — nothing was overwritten.'
+          : 'It could not be quarantined.');
+      if (typeof console !== 'undefined' && console.warn) console.warn(corruptWarning, loaded.error);
+      toast(corruptWarning);
+    }
   }
   function saveStore() {
-    try { storage.setItem(STORAGE_KEY, JSON.stringify(store)); } catch (e) { /* quota: keep the in-memory copy */ }
+    try {
+      storage.setItem(STORAGE_KEY, JSON.stringify(store));
+      quotaWarned = false;
+      return true;
+    } catch (e) {
+      /* Quota/blocked storage: warn once per failure streak instead
+       * of silently losing the save on reload. The in-memory copy
+       * keeps working; a later successful save re-arms the warning. */
+      if (!quotaWarned) {
+        quotaWarned = true;
+        var msg = 'Could not save — browser storage is full or blocked. Changes are only in memory until a save succeeds; export a backup.';
+        if (typeof console !== 'undefined' && console.warn) console.warn(msg, e);
+        toast(msg);
+      }
+      return false;
+    }
   }
 
   function bikes() {
@@ -750,7 +830,9 @@ if (typeof document !== 'undefined') {
   });
   el('clear-btn').addEventListener('click', function () {
     if (!window.confirm('Delete all parts-stash parts? The shared bike roster is NOT touched — only this app\u2019s parts go.')) return;
+    var keepNextId = store.next_id;
     store = emptyStore();
+    if (keepNextId) store.next_id = keepNextId;
     saveStore();
     resetForm();
     renderAll();
@@ -771,7 +853,8 @@ if (typeof module !== 'undefined' && module.exports) {
     CONDITIONS: CONDITIONS, CATEGORY_SUGGESTIONS: CATEGORY_SUGGESTIONS,
     round2: round2, isDateISO: isDateISO, todayISO: todayISO,
     fmtMoney: fmtMoney, slugify: slugify, escapeHtml: escapeHtml,
-    emptyStore: emptyStore, validatePartFields: validatePartFields,
+    emptyStore: emptyStore, quarantineCorruptValue: quarantineCorruptValue,
+    loadStoreFrom: loadStoreFrom, validatePartFields: validatePartFields,
     nextPartId: nextPartId, addPart: addPart, updatePart: updatePart,
     deletePart: deletePart, getPart: getPart, hasPart: hasPart,
     filterParts: filterParts, categoriesInUse: categoriesInUse,
